@@ -1,30 +1,189 @@
+;; VaultCoin - Digital Asset Reserve System
+(define-constant contract-owner tx-sender)
+(define-constant unauthorized (err u100))
+(define-constant low-balance (err u101))
+(define-constant failed-tx (err u102))
+(define-constant invalid-price (err u103))
+(define-constant invalid-amount (err u104))
+(define-constant invalid-percent (err u105))
+(define-constant redemption-failed (err u106))
+(define-constant same-address (err u107))
+(define-constant limit-reached (err u108))
+(define-constant invalid-limit (err u109))
+(define-constant still-locked (err u110))
+(define-constant unverified (err u111))
+(define-constant verified-already (err u112))
+(define-constant reward-error (err u113))
 
-;; title: reserve
-;; version:
-;; summary:
-;; description:
+(define-data-var asset-price uint u100)
+(define-data-var holder-limit uint u10000)
+(define-data-var service-fee uint u5)
+(define-data-var redemption-rate uint u90)
+(define-data-var supply-cap uint u1000000)
+(define-data-var circulating-supply uint u0)
+(define-data-var yield-rate uint u10)
+(define-data-var verify-bonus uint u50)
 
-;; traits
-;;
+(define-map vault-balance principal uint)
+(define-map account-balance principal uint)
+(define-map asset-offers {owner: principal} {qty: uint, price: uint})
+(define-map deposited-assets principal {qty: uint, height: uint})
+(define-map certified-users principal bool)
+(define-map trust-score principal uint)
+(define-map frozen-assets principal {qty: uint, release: uint})
 
-;; token definitions
-;;
+(define-private (calc-fee (total uint))
+  (/ (* total (var-get service-fee)) u100))
 
-;; constants
-;;
+(define-private (calc-redemption (amount uint))
+  (/ (* amount (var-get asset-price) (var-get redemption-rate)) u100))
 
-;; data vars
-;;
+(define-private (update-supply (change int))
+  (let ((current (var-get circulating-supply))
+        (new-supply (if (< change 0) (if (>= current (to-uint (- 0 change)))
+                    (- current (to-uint (- 0 change))) u0) (+ current (to-uint change)))))
+    (asserts! (<= new-supply (var-get supply-cap)) limit-reached)
+    (var-set circulating-supply new-supply) (ok true)))
 
-;; data maps
-;;
+(define-public (set-asset-price (price uint))
+  (begin (asserts! (is-eq tx-sender contract-owner) unauthorized)
+    (asserts! (> price u0) invalid-price) (var-set asset-price price) (ok true)))
 
-;; public functions
-;;
+(define-public (set-service-fee (fee uint))
+  (begin (asserts! (is-eq tx-sender contract-owner) unauthorized)
+    (asserts! (<= fee u100) invalid-percent) (var-set service-fee fee) (ok true)))
 
-;; read only functions
-;;
+(define-public (set-redemption-rate (rate uint))
+  (begin (asserts! (is-eq tx-sender contract-owner) unauthorized)
+    (asserts! (<= rate u100) invalid-percent) (var-set redemption-rate rate) (ok true)))
 
-;; private functions
-;;
+(define-public (set-supply-cap (cap uint))
+  (begin (asserts! (is-eq tx-sender contract-owner) unauthorized)
+    (asserts! (>= cap (var-get circulating-supply)) invalid-limit)
+    (var-set supply-cap cap) (ok true)))
 
+(define-public (create-offer (amount uint) (price uint))
+  (let ((balance (default-to u0 (map-get? vault-balance tx-sender)))
+        (current (get qty (default-to {qty: u0, price: u0} 
+         (map-get? asset-offers {owner: tx-sender})))) (total (+ amount current)))
+    (asserts! (> amount u0) invalid-amount) (asserts! (> price u0) invalid-price)
+    (asserts! (>= balance total) low-balance) (try! (update-supply (to-int amount)))
+    (map-set asset-offers {owner: tx-sender} {qty: total, price: price}) (ok true)))
+
+(define-public (cancel-offer (amount uint))
+  (let ((offer (get qty (default-to {qty: u0, price: u0} 
+         (map-get? asset-offers {owner: tx-sender})))))
+    (asserts! (>= offer amount) low-balance) (try! (update-supply (to-int (- amount))))
+    (map-set asset-offers {owner: tx-sender} {qty: (- offer amount),
+      price: (get price (default-to {qty: u0, price: u0} 
+      (map-get? asset-offers {owner: tx-sender})))}) (ok true)))
+
+(define-public (buy-assets (seller principal) (amount uint))
+  (let ((offer (default-to {qty: u0, price: u0} (map-get? asset-offers {owner: seller})))
+        (cost (* amount (get price offer))) (fee (calc-fee cost)) (total (+ cost fee))
+        (seller-vault (default-to u0 (map-get? vault-balance seller)))
+        (buyer-account (default-to u0 (map-get? account-balance tx-sender)))
+        (seller-account (default-to u0 (map-get? account-balance seller)))
+        (owner-account (default-to u0 (map-get? account-balance contract-owner))))
+    (asserts! (not (is-eq tx-sender seller)) same-address)
+    (asserts! (> amount u0) invalid-amount)
+    (asserts! (>= (get qty offer) amount) low-balance)
+    (asserts! (>= seller-vault amount) low-balance)
+    (asserts! (>= buyer-account total) low-balance)
+    (map-set vault-balance seller (- seller-vault amount))
+    (map-set asset-offers {owner: seller} {qty: (- (get qty offer) amount), price: (get price offer)})
+    (map-set account-balance tx-sender (- buyer-account total))
+    (map-set vault-balance tx-sender (+ (default-to u0 (map-get? vault-balance tx-sender)) amount))
+    (map-set account-balance seller (+ seller-account cost))
+    (map-set account-balance contract-owner (+ owner-account fee))
+    (map-set trust-score seller (+ (default-to u0 (map-get? trust-score seller)) u1)) (ok true)))
+
+(define-public (redeem-assets (amount uint))
+  (let ((vault (default-to u0 (map-get? vault-balance tx-sender)))
+        (payout (calc-redemption amount))
+        (owner-account (default-to u0 (map-get? account-balance contract-owner))))
+    (asserts! (> amount u0) invalid-amount) (asserts! (>= vault amount) low-balance)
+    (asserts! (>= owner-account payout) redemption-failed)
+    (map-set vault-balance tx-sender (- vault amount))
+    (map-set account-balance tx-sender (+ (default-to u0 (map-get? account-balance tx-sender)) payout))
+    (map-set account-balance contract-owner (- owner-account payout))
+    (map-set vault-balance contract-owner (+ (default-to u0 (map-get? vault-balance contract-owner)) amount))
+    (try! (update-supply (to-int (- amount)))) (ok true)))
+
+(define-public (deposit-assets (amount uint))
+  (let ((vault (default-to u0 (map-get? vault-balance tx-sender)))
+        (deposited (get qty (default-to {qty: u0, height: u0} (map-get? deposited-assets tx-sender)))))
+    (asserts! (> amount u0) invalid-amount) (asserts! (>= vault amount) low-balance)
+    (map-set vault-balance tx-sender (- vault amount))
+    (map-set deposited-assets tx-sender {qty: (+ deposited amount), height: block-height}) (ok true)))
+
+(define-public (withdraw-assets (amount uint))
+  (let ((deposit (default-to {qty: u0, height: u0} (map-get? deposited-assets tx-sender)))
+        (deposited (get qty deposit)) (duration (- block-height (get height deposit)))
+        (bonus (/ (* amount (var-get yield-rate) duration) u10000))
+        (owner-account (default-to u0 (map-get? account-balance contract-owner))))
+    (asserts! (> amount u0) invalid-amount) (asserts! (>= deposited amount) low-balance)
+    (asserts! (>= owner-account bonus) reward-error)
+    (map-set deposited-assets tx-sender {qty: (- deposited amount), height: block-height})
+    (map-set vault-balance tx-sender (+ (default-to u0 (map-get? vault-balance tx-sender)) amount))
+    (map-set account-balance tx-sender (+ (default-to u0 (map-get? account-balance tx-sender)) bonus))
+    (map-set account-balance contract-owner (- owner-account bonus)) (ok true)))
+
+(define-public (freeze-assets (amount uint) (blocks uint))
+  (let ((vault (default-to u0 (map-get? vault-balance tx-sender)))
+        (frozen (get qty (default-to {qty: u0, release: u0} (map-get? frozen-assets tx-sender)))))
+    (asserts! (> amount u0) invalid-amount) (asserts! (> blocks u0) invalid-amount)
+    (asserts! (>= vault amount) low-balance) (map-set vault-balance tx-sender (- vault amount))
+    (map-set frozen-assets tx-sender {qty: (+ frozen amount), release: (+ block-height blocks)}) (ok true)))
+
+(define-public (unfreeze-assets)
+  (let ((freeze (default-to {qty: u0, release: u0} (map-get? frozen-assets tx-sender)))
+        (frozen (get qty freeze)) (release (get release freeze)))
+    (asserts! (>= block-height release) still-locked) (asserts! (> frozen u0) invalid-amount)
+    (map-set vault-balance tx-sender (+ (default-to u0 (map-get? vault-balance tx-sender)) frozen))
+    (map-set frozen-assets tx-sender {qty: u0, release: u0}) (ok true)))
+
+(define-public (certify-user (user principal))
+  (begin (asserts! (is-eq tx-sender contract-owner) unauthorized)
+    (asserts! (not (default-to false (map-get? certified-users user))) verified-already)
+    (map-set certified-users user true)
+    (map-set trust-score user (+ (default-to u0 (map-get? trust-score user)) u100))
+    (map-set account-balance user (+ (default-to u0 (map-get? account-balance user)) (var-get verify-bonus))) (ok true)))
+
+(define-public (transfer-batch (recipients (list 10 {to: principal, qty: uint})))
+  (let ((vault (default-to u0 (map-get? vault-balance tx-sender)))
+        (total (fold + (map get-qty recipients) u0)))
+    (asserts! (>= vault total) low-balance)
+    (map-set vault-balance tx-sender (- vault total)) (ok (map process-tx recipients))))
+
+(define-private (get-qty (tx {to: principal, qty: uint})) (get qty tx))
+
+(define-private (process-tx (tx {to: principal, qty: uint}))
+  (let ((to (get to tx)) (qty (get qty tx)) (balance (default-to u0 (map-get? vault-balance to))))
+    (map-set vault-balance to (+ balance qty)) true))
+
+(define-read-only (get-asset-price) (ok (var-get asset-price)))
+(define-read-only (get-service-fee) (ok (var-get service-fee)))
+(define-read-only (get-redemption-rate) (ok (var-get redemption-rate)))
+(define-read-only (get-vault-balance (user principal)) (ok (default-to u0 (map-get? vault-balance user))))
+(define-read-only (get-account-balance (user principal)) (ok (default-to u0 (map-get? account-balance user))))
+(define-read-only (get-asset-offer (user principal)) (ok (default-to {qty: u0, price: u0} (map-get? asset-offers {owner: user}))))
+(define-read-only (get-holder-limit) (ok (var-get holder-limit)))
+(define-read-only (get-circulating-supply) (ok (var-get circulating-supply)))
+(define-read-only (get-supply-cap) (ok (var-get supply-cap)))
+(define-read-only (get-deposited-assets (user principal)) (ok (default-to {qty: u0, height: u0} (map-get? deposited-assets user))))
+(define-read-only (get-frozen-assets (user principal)) (ok (default-to {qty: u0, release: u0} (map-get? frozen-assets user))))
+(define-read-only (get-trust-score (user principal)) (ok (default-to u0 (map-get? trust-score user))))
+(define-read-only (is-certified (user principal)) (ok (default-to false (map-get? certified-users user))))
+
+(define-public (set-holder-limit (limit uint))
+  (begin (asserts! (is-eq tx-sender contract-owner) unauthorized)
+    (asserts! (> limit u0) invalid-amount) (var-set holder-limit limit) (ok true)))
+
+(define-public (set-yield-rate (rate uint))
+  (begin (asserts! (is-eq tx-sender contract-owner) unauthorized)
+    (asserts! (<= rate u100) invalid-percent) (var-set yield-rate rate) (ok true)))
+
+(define-public (set-verify-bonus (bonus uint))
+  (begin (asserts! (is-eq tx-sender contract-owner) unauthorized)
+    (asserts! (> bonus u0) invalid-amount) (var-set verify-bonus bonus) (ok true)))
